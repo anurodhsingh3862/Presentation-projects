@@ -1,0 +1,317 @@
+---
+title: "Health insurance charges"
+output: html_document
+date: "2025-09-14"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+******SUMMARY******
+The objective of this project was to predict health insurance charges for a city in Ohio using a dataset of about 1300 individuals with features such as age, sex, BMI, number of children, smoker status, region, and charges. After data cleaning, preprocessing, and exploratory analysis, I engineered new features (age bands, BMI categories, smoker × BMI interactions) and trained both linear regression and random forest models with 5-fold cross-validation on a 70/30 train–test split. Model performance was evaluated using RMSE, MAE, and R², with the random forest outperforming linear regression. Based on variable importance and residual diagnostics, I identified smoking and BMI as the strongest drivers of cost and recommended targeted interventions. The workflow moved through descriptive analytics (EDA, correlations), predictive analytics (modeling), and prescriptive analytics (business actions) to provide actionable insights for insurance plan design and cost control.
+
+Techniques Used:
+Linear Regression and Random Forest with cross-validation.
+Model evaluation with RMSE, MAE, and R² metrics.
+
+Key Results:
+Random Forest outperformed Linear Regression in prediction accuracy.
+Smoking status and BMI were the most significant predictors of insurance charges.
+
+Prescriptive Insights:
+High-cost groups (e.g., smokers with high BMI) should be the focus of wellness programs to reduce claims.
+Regular retraining of the model with new data is recommended to maintain accuracy.
+Insights can guide insurance plan design, preventive care strategies, and cost management policies.
+******
+
+🔹 I. Descriptive Analytics (What happened? What does the data look like?)
+
+Purpose: Summarize, visualize, and explore the dataset to understand structure, patterns, and anomalies.
+🔹 1) Problem Definition & Goal
+
+Predicting health insurance charges for population of a city using demographic and lifestyle features to:
+Estimate expected costs (budgeting/plan design)
+Identify key drivers (e.g., smoking, BMI)
+```{r}
+#install.packages("dplyr")
+library(dplyr)
+```
+
+🔹 2) Data Collection
+
+Source: CSV flat file (insurance.csv) representing population's health-insurance records.
+```{r}
+# Core libraries (use base functions if some fail to load)
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(ggplot2)
+  library(caret)
+  library(randomForest)
+})
+
+# Loading dataset directly from path
+input <- read.csv("/Users/anurodhsingh/Desktop/Business Analytics/insurance.csv",
+                  stringsAsFactors = FALSE)
+
+# Looking at the data
+head(input, 10)
+str(input)
+```
+🔹 3) Data Cleaning & Preprocessing
+
+Handling missing values
+Standardizing categorical variables
+Ensuring charges are numeric and valid
+```{r}
+# Basic NA audit
+data.frame(
+  variable = names(input),
+  missing_pct = sapply(input, function(x) mean(is.na(x)) * 100)
+) %>% arrange(desc(missing_pct))
+
+# Coerce expected types
+input <- input %>%
+  mutate(
+    # normalize smoker labels
+    smoker = tolower(as.character(smoker)),
+    smoker = ifelse(smoker %in% c("yes","y","1"), "yes",
+                    ifelse(smoker %in% c("no","n","0"), "no", NA_character_)),
+    smoker = factor(smoker, levels = c("no","yes")),
+    sex    = factor(tolower(as.character(sex))),      # if present
+    region = factor(tolower(as.character(region))),  # if present
+    age    = as.numeric(age),
+    bmi    = as.numeric(bmi),
+    children = as.integer(children),
+    charges  = as.numeric(charges)
+  )
+
+# Drop rows missing key fields (minimal)
+model_df <- input %>%
+  filter(!is.na(charges), !is.na(age), !is.na(bmi), !is.na(children), !is.na(smoker)) %>%
+  { if ("region" %in% names(.)) filter(., !is.na(region)) else . }
+
+summary(model_df$charges)
+```
+
+
+🔹 4. Exploratory Data Analysis (EDA)
+
+We check distributions, correlations, and outliers.
+```{r}
+
+# Charges distribution (fallback to base if ggplot fails)
+try({
+  ggplot(model_df, aes(charges)) +
+    geom_histogram(bins = 40, color = "grey20", fill = "steelblue") +
+    labs(title = "Distribution of Insurance Charges", x = "Charges", y = "Count")
+}, silent = TRUE)
+
+# Numeric correlation
+num_tbl <- model_df[, sapply(model_df, is.numeric), drop = FALSE]
+round(cor(num_tbl, use = "pairwise.complete.obs"), 2)
+```
+
+🔹 5) Feature Engineering
+
+Age band buckets
+BMI category
+Interactions (smoker × BMI, smoker × age)
+Optional log-charges (for residual diagnostics only)
+```{r}
+
+# Age bands & BMI categories
+model_df <- model_df %>%
+  mutate(
+    age_band = cut(age, breaks = c(17,25,35,45,55,65,100),
+                   labels = c("18–25","26–35","36–45","46–55","56–65","66+"),
+                   right = TRUE),
+    bmi_cat = cut(bmi, breaks = c(-Inf,18.5,25,30,Inf),
+                  labels = c("under","normal","over","obese"), right = TRUE),
+    bmi_smoker = bmi * as.numeric(smoker == "yes"),
+    age_smoker = age * as.numeric(smoker == "yes"),
+    log_charges = log1p(charges)  # for diagnostics; we still evaluate in original scale
+  )
+
+# Check class balance & categorical levels
+table(model_df$smoker, useNA = "ifany")
+if ("region" %in% names(model_df)) table(model_df$region)
+
+```
+🔹 II. Predictive Analytics (What will happen? Can we forecast outcomes?)
+
+Purpose: Build and validate statistical/machine learning models to predict charges.
+
+🔹 6) Train/Test Split
+
+Training = 70%. Testing = 30%
+```{r}
+set.seed(2025)
+idx <- createDataPartition(model_df$charges, p = 0.7, list = FALSE)
+train <- model_df[idx, ]
+test  <- model_df[-idx, ]
+nrow(train); nrow(test)
+```
+
+🔹 7) Modeling (Regression)
+
+We’ll fit:
+Linear Regression (baseline)
+Random Forest (nonlinear)
+Using 5-fold CV (where applicable) and compare on RMSE.
+```{r}
+ctrl <- trainControl(method = "cv", number = 5)
+
+# Formula: choose parsimonious + interactions + factors if present
+base_terms <- c("age","bmi","children","smoker")
+extra_terms <- c("bmi_smoker","age_smoker",
+                 if ("region" %in% names(train)) "region" else NULL,
+                 "age_band","bmi_cat")
+
+final_terms <- paste(c(base_terms, extra_terms), collapse = " + ")
+fm <- as.formula(paste("charges ~", final_terms))
+fm
+```
+
+7a) Linear Regression (CV via caret)
+```{r}
+set.seed(2025)
+lm_fit <- train(
+  fm, data = train,
+  method = "lm",
+  trControl = ctrl,
+  metric = "RMSE"
+)
+summary(lm_fit$finalModel)
+
+```
+
+7b) Random Forest
+```{r}
+set.seed(2025)
+rf_fit <- train(
+  fm, data = train,
+  method = "rf",
+  trControl = ctrl,
+  tuneLength = 5,
+  metric = "RMSE",
+  importance = TRUE
+)
+rf_fit
+```
+
+🔹 8) Evaluation (Test Set) — RMSE / MAE / R²
+
+```{r}
+# 1) Get test-set predictions
+pred_lm <- predict(lm_fit, newdata = test)
+pred_rf <- predict(rf_fit, newdata = test)
+
+# 2) Metric helper (close the function properly)
+metrics <- function(truth, pred) {
+  rmse <- sqrt(mean((pred - truth)^2, na.rm = TRUE))
+  mae  <- mean(abs(pred - truth), na.rm = TRUE)
+  r2   <- suppressWarnings(cor(truth, pred, use = "pairwise.complete.obs")^2)
+  c(RMSE = rmse, MAE = mae, R2 = r2)
+}
+
+# 3) Build comparison table
+eval_tbl <- data.frame(
+  Model = c("Linear Regression", "Random Forest"),
+  rbind(
+    metrics(test$charges, pred_lm),
+    metrics(test$charges, pred_rf)
+  ),
+  row.names = NULL, check.names = FALSE
+)
+
+# 4) Order by RMSE (lower is better)
+eval_tbl <- eval_tbl[order(eval_tbl$RMSE), ]
+print(eval_tbl)
+```
+
+🔹 9) Residual Diagnostics (best model)
+```{r}
+# Pick best (lowest RMSE)
+best_row <- eval_tbl[order(eval_tbl$RMSE), ][1, ]
+best_model_name <- best_row$Model
+best_model_name
+
+# Predictions from the best model
+best_pred <- switch(best_model_name,
+  "Linear Regression" = pred_lm,
+  "Random Forest"     = pred_rf
+)
+
+# Residuals
+resid <- test$charges - best_pred
+
+par(mfrow = c(1,2))
+hist(resid, breaks = 40,
+     main = paste("Residuals:", best_model_name),
+     xlab = "Residual")
+
+plot(best_pred, resid, pch = 16, cex = 0.7,
+     main = "Residuals vs Predicted",
+     xlab = "Predicted", ylab = "Residuals")
+abline(h = 0, col = "red", lwd = 2)
+par(mfrow = c(1,1))
+```
+🔹 III. Prescriptive Analytics (What should we do? Which decisions optimize outcomes?)
+
+Purpose: Recommend actions or policies based on predictions and scenario analysis.
+
+🔹 10) Reporting & Exports
+
+Predictions file (student-level predictions)
+Model comparison table
+Top variable importance (for RF if selected)
+```{r}
+# 1) Build predictions and absolute error
+predictions <- test %>%
+  mutate(
+    pred_charges = best_pred,
+    abs_error = abs(charges - pred_charges)
+  )
+
+# 2) Ensure optional columns exist (create fallbacks if missing)
+if (!"student_id" %in% names(predictions)) {
+  predictions$student_id <- rownames(predictions)          # fallback id
+}
+if (!"region" %in% names(predictions)) {
+  predictions$region <- NA_character_                      # placeholder
+}
+
+# 3) Select the columns safely, in the order you want
+predictions_out <- predictions %>%
+  dplyr::select(
+    student_id,
+    dplyr::any_of(c("age","bmi","children","smoker","region","charges","pred_charges","abs_error"))
+  )
+
+# 4) Export helpers
+safe_write_csv <- function(df, path) {
+  ok <- requireNamespace("readr", quietly = TRUE)
+  if (ok) readr::write_csv(df, path) else write.csv(df, path, row.names = FALSE)
+}
+
+# 5) Save outputs (no params; fixed filenames)
+safe_write_csv(predictions_out, "ksu_insurance_predictions.csv")
+safe_write_csv(eval_tbl,        "ksu_insurance_model_eval.csv")
+
+# 6) Variable importance if RF is best
+if (best_model_name == "Random Forest") {
+  vi <- varImp(rf_fit)$importance
+  vi <- tibble::rownames_to_column(as.data.frame(vi), var = "feature") %>%
+    arrange(desc(Overall))
+  safe_write_csv(vi, "ksu_insurance_rf_var_importance.csv")
+  head(vi, 15)
+}
+```
+
+🔹 11) Business Action & Feedback
+
+Use predictions to segment people by expected cost bands.
+High-cost drivers (e.g., smoker, high BMI) can inform wellness initiatives.
+Periodically retrain with new cohorts; monitor RMSE drift.
+
+
